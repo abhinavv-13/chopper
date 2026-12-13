@@ -1,191 +1,248 @@
+<div align="center">
+
+<img src="./static/assets/chopper-full-logo.png" width="220" alt="Chopper" />
+
 # Chopper
 
-Free, high-performance, and 100% local clipping platform that transforms long YouTube videos and livestreams directly from a YouTube URL into viral 1080p vertical shorts for TikTok, YouTube Shorts, and Instagram Reels.
+**On-Device AI Clipping & Vertical Video Engine for Long-Form Streams and VODs**
+
+Transform long YouTube videos, livestreams, and local recordings into ready-to-post `1080×1920` vertical shorts with automated facecam framing, acoustic & chat spike detection, word-level ASS karaoke captions, and `-14 LUFS` loudness mastering.
 
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB)
 ![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688)
+![OpenCV](https://img.shields.io/badge/vision-OpenCV_YuNet-5C3EE8)
+![Whisper](https://img.shields.io/badge/ASR-Faster--Whisper-orange)
 ![FFmpeg](https://img.shields.io/badge/video-FFmpeg-green)
-![Whisper](https://img.shields.io/badge/AI-Whisper-orange)
 ![License](https://img.shields.io/badge/license-MIT-blue)
+
+[Overview](#overview) · [Architecture](#architecture) · [Framing & Audio Engine](#framing-and-audio-engine) · [Getting Started](#getting-started) · [Configuration](#configuration) · [API Reference](#api-reference) · [CLI Usage](#cli-usage)
+
+</div>
+
+---
 
 ## Overview
 
-Chopper ingests hours of raw livestream footage and automates the entire vertical content workflow locally on your hardware.
+Editing multi-hour livestreams into vertical Shorts, Reels, or TikToks typically requires scrubbing waveforms by hand, dual-cropping facecam and gameplay tracks, transcribing dialogue, and syncing burned-in captions.
 
-* **Automated Facecam Isolation**: Neural face tracking locates the streamer camera in the stream frame and pins it above full gameplay.
-* **Acoustic Peak Detection**: Analyzes decibel spikes, laughter bursts, and sudden volume transitions to detect clutch plays and viral moments.
-* **Animated Karaoke Subtitles**: Local Whisper AI transcribes spoken audio into word-accurate, synchronized ASS vertical captions.
-* **Zero API Keys Required**: No OpenAI, Anthropic, or external API keys needed. You do not need to configure any paid cloud accounts.
-* **100% Local Execution**: All rendering, audio processing, and neural transcription run directly on your own CPU and GPU with zero subscription fees and complete footage privacy.
+**Chopper** automates the end-to-end pipeline locally using FastAPI, `yt-dlp`, FFmpeg, OpenCV YuNet, and Faster-Whisper—with zero external cloud rendering or paid API keys:
+
+* **Direct URL Ingestion & Local Uploads**: Resolves stream metadata and clipped preview/source segments via `yt-dlp`, or accepts drag-and-drop `.mp4`, `.mov`, `.webm`, and `.mkv` uploads up to `2 GB` (`MAX_UPLOAD_SIZE`).
+* **Multi-Signal Highlight Discovery**: Combines audio RMS dB jump detection (`volume_jump_db`) and live-chat replay velocity surges (`chat_jump`) to isolate peak reactions, clutch rounds, and high-engagement windows.
+* **Three Adaptive 9:16 Layouts (`auto | stack | crop | blur`)**: Automatically chooses split facecam+gameplay stacking, dynamic face tracking, or blurred background framing using OpenCV YuNet ONNX face detection and static overlay edge tracking.
+* **Word-Level ASS Karaoke Subtitles**: Transcribes spoken audio on-device with `faster-whisper` (`tiny` scan / `base` captions) and generates timed ASS subtitle overlays with configurable colors, font sizes, and word grouping (`cap_words = 3`).
+* **Broadcast Audio & Hardware-Accelerated Export**: Cross-correlation audio envelope syncing keeps segments frame-accurate, while FFmpeg normalizes exports to `-14 LUFS` with automatic encoder fallback (`h264_videotoolbox`, `h264_nvenc`, `h264_qsv`, `h264_amf`, or `libx264`).
+* **Hardened FastAPI Backend**: Enforces SSRF validation (`validate_public_url`) blocking private/loopback/link-local IPs, strict path-traversal defense (`safe_resolve_video`), and FFmpeg filter escaping (`escape_ffmpeg_drawtext`).
+
+---
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[YouTube URL or Local File] --> B[FastAPI Ingestion]
-    B --> C[Audio Energy Peak Detection]
-    B --> D[Neural Facecam: OpenCV YuNet]
-    C --> E[Whisper AI Transcription]
-    D --> F[9:16 Framing Engine]
-    E --> G[ASS Karaoke Subtitles]
-    F --> H[FFmpeg 1080p Encoder]
-    G --> H
-    H --> I[-14 LUFS Normalization]
-    I --> J[(Vertical MP4 Output)]
+    IN["YouTube URL / Local VOD<br/>(yt-dlp or File Upload)"] --> API["FastAPI Orchestrator<br/>(SSRF & Path Guards)"]
+    API --> SIG["Signal Discovery<br/>RMS dB Jumps + Chat Spikes"]
+    API --> VIS["Facecam Tracker<br/>FFmpeg 2fps + OpenCV YuNet"]
+    SIG --> ASR["Faster-Whisper ASR<br/>Word-Level Timestamps"]
+    VIS --> FRM["9:16 Framing Engine<br/>stack · crop · blur"]
+    ASR --> SUB["ASS Karaoke & Titlebar Renderer"]
+    FRM --> ENC["FFmpeg 1080×1920 Composer<br/>GPU Probe + x264 Fallback"]
+    SUB --> ENC
+    ENC --> OUT[("-14 LUFS Vertical MP4<br/>exports/")]
 ```
 
-### Processing pipeline
+### Execution pipeline
 
-1. **Ingestion & Stream Verification**: Resolves YouTube video or livestream URL directly using built-in `yt-dlp` (or accepts local video file uploads), verifies container codecs, and extracts keyframe metadata with zero external APIs.
-2. **Highlight Discovery**: Computes root-mean-square (RMS) energy windows across the audio track to pinpoint high-energy segments (laughter, shouts, clutch moments).
-3. **Facecam Localization**: Analyzes stream quadrants using the OpenCV YuNet ONNX face detection model to crop the camera feed and generate framing coordinates.
-4. **Whisper Transcription**: Generates word-level timestamps and formats animated ASS karaoke subtitle dialogue layers.
-5. **Multi-layer Composite Rendering**: Merges top facecam crop, bottom gameplay crop, viral headline titlecard, and subtitles into a single 1080x1920 60 FPS output.
-6. **Broadcast Audio Mastering**: Normalizes overall output loudness to -14 LUFS with a -1.5 dB true peak ceiling for mobile platform algorithms.
+1. **Ingestion & Validation**: Validates incoming URLs against SSRF allowlists (`http`/`https`, public non-private IP checks) or saves sanitized uploads to `uploads/`, extracting stream metadata and a 45-second quick preview (`prev_<id>.mp4`).
+2. **Facecam Localization (`sc/frame.py`)**: Samples frames via FFmpeg (`640px` wide at `2 FPS`), runs `face_yunet.onnx` face detection, and detects stationary overlay borders across sampled frames to lock exact facecam rectangles.
+3. **Highlight Scoring (`sc/highlights.py`, `sc/listen.py`)**: Scans decoded `16 kHz` audio tracks for sudden energy spikes and optional YouTube live-chat replays to locate candidate start/end windows (`15–59s` default).
+4. **Audio Envelope Sync (`sc/produce.py`)**: Aligns downloaded clip slices to master audio using `100 Hz` log-RMS sliding-window correlation before rendering.
+5. **Subtitle & Titlecard Synthesis (`sc/subs.py`, `sc/titlecard.py`)**: Formats active word-highlighted ASS dialogue layers and crisp top headline cards anchored cleanly along the facecam split seam.
+6. **1080p Vertical Mastering**: Composites video layers, burns headlines/subtitles, probes working hardware encoders when `--fast` is enabled, normalizes audio (`-14 LUFS`, `192k`), and serves final clips via `/media/exports/`.
 
-### Why on-device
+---
 
-Cloud-based clipping services charge recurring monthly subscriptions, throttle video length, and upload private creator VODs to remote servers. Chopper performs all computer vision, neural transcription, and video encoding locally, giving creators unlimited rendering capacity and complete control over their raw footage.
+## Framing and Audio Engine
 
-### Local AI Models
+Chopper inspects detected face dimensions (`big_face = 0.13` width threshold) to switch dynamically between three vertical aspect strategies:
 
-You do not need to purchase API credits or host heavy LLMs. Chopper uses lightweight, embedded AI models that execute entirely on local hardware:
+| Layout Mode | Trigger Condition | Composition Behavior |
+|---|---|---|
+| **`stack`** | Small live face / webcam overlay | Places facecam panel on top (`cam_share`: `0.38` Web / `0.40` CLI) stacked directly above full-width gameplay |
+| **`crop`** | Talking head / podcast (`face > 13%` width) | Centers and smoothly follows the active face inside a full `1080×1920` crop window |
+| **`blur`** | No face or overlay detected | Centers the source `16:9` frame over a Gaussian-blurred full-bleed background |
 
-* **Faster-Whisper (`tiny` / `base`)**: Local CTranslate2-optimized speech recognition model for word-accurate subtitles. Runs completely on device without transmitting audio over the network.
-* **OpenCV YuNet ONNX**: High-speed, 300 KB convolutional neural network that detects streamer facecam coordinates in real time on any standard CPU.
-* **RMS Acoustic Heatmap Engine**: Mathematical root-mean-square volume peak analysis that flags energetic stream moments with zero AI compute overhead.
+### Web Studio Workflows
 
-## System Requirements
+* **Quick Batch Generation (`/api/generate-batch-clips`)**: Paste a YouTube stream URL or upload a VOD, specify batch count (`1–12` clips) and clip duration (`5–180s`), and let Chopper auto-discover peaks and render ready-to-download vertical clips.
+* **Manual Frame & Export Studio (`/api/export-clip`)**: Fine-tune `start`/`end` timestamps (`<= 300s`), override `cam_x` / `cam_y` / `cam_w` / `cam_h` percentages visually, toggle overlays (`wasted`, `streamer_tag`), and render custom cuts.
+* **Non-Destructive Headline Re-render (`/api/update-clip-headline`)**: Update headline title overlays on existing exported clips without repeating highlight detection or transcription.
 
-| Component | Minimum Specification | Recommended Specification |
-|-----------|----------------------|---------------------------|
-| Operating System | Windows 10/11 (64-bit), macOS 12+, Ubuntu 20.04+ | Windows 11, macOS (Apple Silicon M1/M2/M3), Ubuntu 22.04+ |
-| Processor (CPU) | 4 Cores (Intel Core i3/i5 8th Gen, AMD Ryzen 3) | 6+ Cores (Intel Core i5/i7 10th Gen+, AMD Ryzen 5+) |
-| Memory (RAM) | 4 GB RAM | 8 GB or 16 GB RAM |
-| Graphics (GPU) | None required (CPU software encoding works 100%) | Dedicated NVIDIA GPU (NVENC), Intel QSV, or Apple Silicon |
-| Storage | 2 GB free disk space | 10 GB+ SSD space (for video cache and fast exports) |
-| Cloud AI APIs | Zero (No API keys or cloud accounts needed) | Zero (No API keys or cloud accounts needed) |
+---
 
-## Setup
+## Getting Started
 
 ### Prerequisites
 
-* Python 3.10 or higher installed.
-* FFmpeg installed and available in system `PATH`.
-* Modern browser (Chrome, Edge, Firefox, Safari).
+* **Python `3.10+`**
+* **FFmpeg & FFprobe** available on system `PATH`
+* **Node.js or Deno** runtime on `PATH` (used by `yt-dlp` for YouTube signature extraction)
 
 ### Installation
-
-1. **Clone repository:**
 
 ```bash
 git clone https://github.com/abhinavv-13/chopper.git
 cd chopper
-```
-
-2. **Install dependencies:**
-
-```bash
 pip install -r requirements.txt
 ```
 
-3. **Start the backend server:**
+### Run the Web Studio
 
 ```bash
 python server.py
 ```
 
-4. **Access the application:**
-
-Open your web browser and navigate to:
+Open your browser at:
 
 ```text
 http://127.0.0.1:8000
 ```
 
-## Workflows
+---
 
-### 1. YouTube URL Clipping
+## Configuration
 
-1. Paste any public YouTube video or livestream URL (e.g. `https://www.youtube.com/watch?v=...`) into the input bar.
-2. Select desired clip duration (30s, 45s, 60s).
-3. Click **Chop Stream**. Chopper directly resolves the YouTube stream via built-in `yt-dlp` locally on your machine with zero cloud uploads or third-party API dependencies.
-4. The Chopper HUD displays real-time processing passes (Facecam Locking, Audio Peak Slicing, Caption Burn-in).
-5. Preview clips in the batch modal and download final 1080p MP4 files.
+### Environment Variables
 
-### 2. Local File Upload
+| Variable | Default | Purpose |
+|---|---|---|
+| `MAX_UPLOAD_SIZE` | `2147483648` (`2 GB`) | Maximum accepted multipart video upload size in bytes |
+| `PROCESS_TIMEOUT` | `600` (`10m`) | Server processing timeout limit in seconds |
+| `ALLOWED_ORIGINS` | `http://localhost:8000,http://127.0.0.1:8000,https://chopper.video` | Comma-separated CORS allowlist |
+| `STREAMCLIPS_HOME` | `~/StreamClips` | Directory storing CLI output, cached models (`face_yunet.onnx`), watchlist, and `settings.json` |
 
-1. Drag and drop any `.mp4`, `.mkv`, `.mov`, or `.webm` recording onto the upload zone.
-2. Select target duration and trigger processing.
-3. Review auto-framed vertical clips directly in the browser player.
+### `settings.json` Overrides (`$STREAMCLIPS_HOME/settings.json`)
 
-## Project structure
+Override any pipeline default in JSON (`sc/settings.py`):
+
+```json
+{
+  "scan_model": "tiny",
+  "caption_model": "base",
+  "language": null,
+  "clips": 3,
+  "min_len": 15,
+  "max_len": 59,
+  "layout": "auto",
+  "cam_share": 0.40,
+  "cap_font": "Arial Black",
+  "cap_size": 86,
+  "cap_words": 3,
+  "cap_active": "FFD400",
+  "crf": 21,
+  "x264_preset": "fast",
+  "loudness": -14,
+  "audio_kbps": 192
+}
+```
+
+---
+
+## API Reference
+
+All HTTP endpoints served by [`server.py`](./server.py):
+
+| Method | Endpoint | Description |
+|---|---|---|
+| `GET` | `/api/health` | Returns server status, `uptime_seconds`, and active upload/export limits. |
+| `POST` | `/api/process-url` | SSRF-validates a public stream URL, fetches `yt-dlp` metadata, and extracts a 45s preview clip (`prev_<id>.mp4`). |
+| `POST` | `/api/upload` | Streams multipart `.mp4`/`.mov`/`.webm`/`.mkv` file uploads to `uploads/` and returns probed resolution/duration metadata. |
+| `POST` | `/api/detect-facecam` | Samples frames and returns detected `cam_x`, `cam_y`, `cam_w`, `cam_h` percentages and detection method (`how`). |
+| `POST` | `/api/detect-highlights` | Analyzes audio volume spikes and returns ranked highlight markers (`PEAK REACTION`, `CLUTCH MOMENT`, `HYPED CHAT`, `FUNNY MOMENT`, `WINNING PLAY`). |
+| `POST` | `/api/generate-batch-clips` | Runs automated batch discovery & vertical `1080×1920` rendering from a URL or uploaded file (`count: 1–12`, `duration: 5–180s`). |
+| `POST` | `/api/export-clip` | Renders a custom manual slice (`start`, `end`, custom facecam box, optional `wasted` & `streamer_tag`) to `exports/`. |
+| `POST` | `/api/update-clip-headline` | Re-overlays an updated `titlecard` onto an existing exported clip. |
+
+Static and generated media routes: `/media/uploads`, `/media/exports`, `/assets`, and `/`.
+
+---
+
+## CLI Usage
+
+Chopper also includes a full headless CLI entrypoint in [`sc/cli.py`](./sc/cli.py) with `find`, `clip`, and `doctor` subcommands:
+
+```bash
+# Check FFmpeg, FFprobe, yt-dlp, JS runtime, AI models, and agent CLI availability
+python -m sc.cli doctor
+
+# Discover top recent streams for a topic
+python -m sc.cli find --topic "Valorant" --when today --count 8
+
+# Clip directly from one or more URLs with GPU encoding & custom layout
+python -m sc.cli clip "https://www.youtube.com/watch?v=..." --clips 3 --layout stack --fast --min 15 --max 59
+
+# Discover streams for a topic and clip automatically in parallel
+python -m sc.cli clip --find --topic "chess" --when week --parallel 2 --language en
+```
+
+Key CLI options (`clip`): `--clips`, `--focus`, `--brain` (`auto | claude | codex | gemini | opencode | agent`), `--model`, `--section` (`1:00:00-2:30:00`), `--new-only`, `--layout` (`auto | stack | crop | blur`), `--cam` (`x,y,w,h`), `--cookies` (browser session auth), `--fast` (hardware encoder probe), `--repick`, `--keep-audio`.
+
+---
+
+## Project Structure
 
 ```text
 chopper/
-├── sc/                     # Core video AI and clipping engine
-│   ├── common.py           # FFmpeg wrappers, audio filters, loudness normalization
-│   ├── frame.py            # Neural facecam detection and 9:16 layout composition
-│   ├── highlights.py       # Audio volume spike and energy segment discovery
-│   ├── listen.py           # Whisper speech-to-text and subtitle timing
-│   ├── pipeline.py         # Multi-stage automated clipping pipeline
-│   ├── produce.py          # 1080p vertical rendering orchestrator
-│   ├── subs.py             # ASS karaoke subtitle generation
-│   └── titlecard.py        # Top headline card rendering
-├── static/                 # Production web frontend
-│   ├── assets/             # Branding graphics, mascot animation, showcase clips
-│   ├── index.html          # Interactive single-page application
-│   ├── 404.html            # 404 error page
-│   ├── privacy.html        # Privacy policy documentation
-│   ├── terms.html          # Terms of service documentation
-│   ├── chopper-loader.js   # Interactive Chopper HUD web component
-│   └── sonner.css          # Toast notification styles
-├── uploads/                # Local stream storage directory
-├── exports/                # Generated 1080p vertical clips
-├── server.py               # FastAPI application and REST endpoints
-├── requirements.txt        # Python dependency manifest
-├── .gitignore              # Git ignore rules
+├── server.py                        # FastAPI server, SSRF/path guards, media endpoints & static mounts
+├── requirements.txt                 # Python dependencies (FastAPI, Faster-Whisper, OpenCV, yt-dlp)
+├── sc/                              # Core AI discovery, framing & FFmpeg rendering engine
+│   ├── __init__.py
+│   ├── brains.py                    # Agent/LLM moment-picker CLI orchestration
+│   ├── cli.py                       # CLI entrypoint (`find`, `clip`, `doctor`)
+│   ├── common.py                    # FFmpeg/ffprobe wrappers, audio decode & path utilities
+│   ├── discover.py                  # Topic stream search & watchlist discovery
+│   ├── frame.py                     # YuNet facecam localization & 9:16 layout engine
+│   ├── highlights.py                # Multi-signal highlight scoring & moment selection
+│   ├── listen.py                    # Whisper ASR & RMS acoustic spike detection
+│   ├── media.py                     # Targeted range downloads via yt-dlp
+│   ├── pipeline.py                  # End-to-end stream clipping coordinator
+│   ├── produce.py                   # Audio envelope sync, GPU probe & clip encoding
+│   ├── settings.py                  # Centralized defaults & settings.json loader
+│   ├── subs.py                      # ASS animated karaoke subtitle generator
+│   └── titlecard.py                 # Styled headline titlebar PNG overlay renderer
+├── static/                          # Web Studio SPA & interactive GSAP/ScrollTrigger assets
+│   ├── assets/                      # Chopper mascot artwork, loader media & showcase preview
+│   ├── index.html                   # Interactive Chopper Web Studio UI
+│   ├── chopper-loader.js            # Interactive Chopper HUD & progress controller
+│   ├── sonner.css                   # Toast notifications
+│   ├── gsap.min.js / ScrollTrigger.min.js / lucide.min.js
+│   ├── 404.html / privacy.html / terms.html
+├── uploads/                         # Ephemeral uploaded & preview media directory
+├── exports/                         # Rendered 1080p vertical MP4 outputs
+├── .gitignore
+├── LICENSE
 └── README.md
 ```
 
-## Code reference
-
-| Module | Responsibility |
-|--------|----------------|
-| `server.py` | FastAPI application entry point, API routing, security middleware, and file streaming. |
-| `sc/frame.py` | Computer vision module; detects facecam position and builds 1080x1920 split-screen crop coordinates. |
-| `sc/listen.py` | Audio transcription module using Faster-Whisper for high-speed word-accurate timestamp generation. |
-| `sc/highlights.py` | Acoustic energy detector; parses audio streams for decibel spikes and laughing bursts. |
-| `sc/subs.py` | Formats word-level subtitle timings into stylized, centered ASS vertical karaoke captions. |
-| `sc/produce.py` | Constructs complex FFmpeg filtergraphs for dual-stream video stitching and hardware-accelerated exports. |
-| `sc/common.py` | Audio normalization (-14 LUFS filter), FFmpeg execution safety, and system font discovery. |
-
-## Design decisions
-
-* **OpenCV YuNet ONNX**: Uses an ultra-lightweight neural face detection model that runs in real time on standard CPUs without requiring expensive CUDA hardware.
-* **Faster-Whisper Integration**: Uses CTranslate2 quantized models for 4x faster transcription speed and reduced RAM usage compared to standard OpenAI Whisper.
-* **Complex Filtergraph Piping**: Streams facecam crops, gameplay crops, and subtitles in a single FFmpeg execution pass to avoid intermediate disk writes and quality loss.
-* **Zero Cloud Architecture**: Designed strictly for on-device operation, ensuring user data privacy and zero API rate limits.
-
-## Limitations
-
-* Streams without speech or audible dialogue will export without subtitle overlays.
-* Initial Whisper model load requires an active internet connection to download model weights (subsequent runs execute 100% offline).
-* Hardware encoding speed depends on local CPU and GPU capabilities (Intel QSV, NVIDIA NVENC, and Apple Silicon supported via FFmpeg).
+---
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
-|---------|---------------|
-| `ffmpeg: command not found` | FFmpeg is not installed or missing from PATH. Install FFmpeg and verify with `ffmpeg -version`. |
-| Port 8000 already in use | Another service is using port 8000. Stop the process or run `uvicorn server:app --port 8080`. |
-| Facecam not detected | Streamer camera may be obscured or unlit. Chopper automatically falls back to centered gameplay crop. |
-| Stream download error | Source stream may be private, geoblocked, or members-only. Test stream URL accessibility in a browser. |
+|---|---|
+| `ffmpeg` or `ffprobe` missing | Install FFmpeg and add its `bin` folder to system `PATH` (`winget install Gyan.FFmpeg` on Windows or `brew install ffmpeg` on macOS). |
+| YouTube URL fails metadata extraction | Ensure Node.js or Deno is installed on `PATH` for `yt-dlp`; for age-restricted streams in CLI mode pass `--cookies chrome`. |
+| URL rejected (`400` private/internal IP) | `validate_public_url()` blocks loopback/private network destinations (`localhost`, `127.0.0.1`, LAN ranges) to prevent SSRF. Use public HTTP/HTTPS links or upload local files. |
+| Facecam not locked in `stack` mode | Obscured or low-contrast webcams fall back cleanly to `blur` or face tracking, or set manual coordinates via `/api/export-clip` / CLI `--cam x,y,w,h`. |
+| Hardware encoding falls back to CPU | `--fast` tests `h264_videotoolbox`, `h264_nvenc`, `h264_qsv`, and `h264_amf` at runtime and uses `libx264` automatically when none are available. |
+| Port `8000` already in use | Stop the conflicting service or launch manually via `uvicorn server:app --port 8080`. |
+
+---
 
 ## Author
 
-Abhinav ([@abhinavv-13](https://github.com/abhinavv-13))
+**Abhinav** ([@abhinavv-13](https://github.com/abhinavv-13))
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
